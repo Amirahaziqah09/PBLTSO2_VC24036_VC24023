@@ -1,14 +1,6 @@
-
-/************************************************************
- * BVI 3114 - Technology System Optimization 2
- * IoT Sensor Data Forecasting System
- * ESP32 + Google Sheets + SMA Forecast
- ************************************************************/
-
-
-// ==========================================================
-// PART 1: RECEIVE SENSOR DATA FROM ESP32
-// ==========================================================
+ // ==========================================================
+ // PART 1: RECEIVE SENSOR DATA FROM ESP32
+ // ==========================================================
 
 function doGet(e) {
   return handleResponse(e);
@@ -18,12 +10,10 @@ function doPost(e) {
   return handleResponse(e);
 }
 
-
 function handleResponse(e) {
 
   var lock = LockService.getScriptLock();
 
-  // Wait for other processes
   if (!lock.tryLock(10000)) {
     return ContentService
       .createTextOutput(JSON.stringify({
@@ -37,11 +27,10 @@ function handleResponse(e) {
 
     var ss = SpreadsheetApp.getActiveSpreadsheet();
 
-    // Always save sensor data in SensorData sheet
     var sheet = ss.getSheetByName("SensorData");
 
-    // Create SensorData sheet if not found
     if (!sheet) {
+
       sheet = ss.insertSheet("SensorData");
 
       sheet.appendRow([
@@ -53,6 +42,7 @@ function handleResponse(e) {
         "Motion",
         "Distance"
       ]);
+
     }
 
     // Parse incoming data
@@ -80,6 +70,7 @@ function handleResponse(e) {
           message: "No data received"
         }))
         .setMimeType(ContentService.MimeType.JSON);
+
     }
 
     // Prepare sensor values
@@ -115,7 +106,14 @@ function handleResponse(e) {
         ? parseFloat(payload.distance)
         : "";
 
-    // Keep fixed column order
+    // Validate numeric sensor data
+    if (
+      payload.temperature !== undefined &&
+      !Number.isFinite(temperature)
+    ) {
+      throw new Error("Invalid temperature value.");
+    }
+
     var data = [
       timestamp,
       temperature,
@@ -126,13 +124,33 @@ function handleResponse(e) {
       distance
     ];
 
-    // Insert sensor data
+    // Save sensor data
     sheet.appendRow(data);
+
+    SpreadsheetApp.flush();
+
+    // Automatically generate forecast
+    var forecastStatus = "updated";
+
+    try {
+
+      generateForecasts(true);
+
+    } catch (forecastError) {
+
+      forecastStatus = "failed";
+
+      console.error(
+        "Forecast error: " + forecastError.toString()
+      );
+
+    }
 
     return ContentService
       .createTextOutput(JSON.stringify({
         status: "success",
-        timestamp: timestamp.toString()
+        timestamp: timestamp.toISOString(),
+        forecast: forecastStatus
       }))
       .setMimeType(ContentService.MimeType.JSON);
 
@@ -150,6 +168,7 @@ function handleResponse(e) {
     lock.releaseLock();
 
   }
+
 }
 
 
@@ -180,20 +199,20 @@ function clearData() {
   var sheet = ss.getSheetByName("SensorData");
 
   if (!sheet) {
+
     SpreadsheetApp.getUi().alert(
       "SensorData sheet not found!"
     );
+
     return;
+
   }
 
   var lastRow = sheet.getLastRow();
 
   if (lastRow > 1) {
 
-    sheet.deleteRows(
-      2,
-      lastRow - 1
-    );
+    sheet.deleteRows(2, lastRow - 1);
 
   }
 
@@ -205,10 +224,10 @@ function clearData() {
 
 
 // ==========================================================
-// PART 4: GENERATE 24-HOUR SMA FORECAST
+// PART 4: GENERATE 24-HOUR LINEAR REGRESSION FORECAST
 // ==========================================================
 
-function generateForecasts() {
+function generateForecasts(silent) {
 
   var ss = SpreadsheetApp.getActiveSpreadsheet();
 
@@ -218,14 +237,17 @@ function generateForecasts() {
   var forecastSheet =
     ss.getSheetByName("Forecasts");
 
-  // Check SensorData sheet
+  // Check SensorData
   if (!sensorSheet) {
 
-    SpreadsheetApp.getUi().alert(
-      "SensorData sheet not found!"
-    );
+    if (!silent) {
+      SpreadsheetApp.getUi().alert(
+        "SensorData sheet not found!"
+      );
+    }
 
     return;
+
   }
 
   // Create Forecasts sheet
@@ -236,107 +258,102 @@ function generateForecasts() {
 
   }
 
-  // Add headers
-  forecastSheet
-    .getRange(1, 1, 1, 4)
-    .setValues([
-      [
-        "Timestamp",
-        "Forecasted Value",
-        "Upper Bound",
-        "Lower Bound"
-      ]
-    ]);
-
-  // Get sensor data
+  // Read sensor data
   var lastRow = sensorSheet.getLastRow();
 
-  if (lastRow < 2) {
+  if (lastRow < 3) {
 
-    SpreadsheetApp.getUi().alert(
-      "Not enough sensor data!"
-    );
-
-    return;
-  }
-
-  // Read timestamp and temperature
-  // Column A = Timestamp
-  // Column B = Temperature
-
-  var data = sensorSheet
-    .getRange(
-      2,
-      1,
-      lastRow - 1,
-      2
-    )
-    .getValues();
-
-  var timestamps = [];
-  var temperatures = [];
-
-  // Validate historical data
-  for (var i = 0; i < data.length; i++) {
-
-    var timestamp = data[i][0];
-
-    var temperature =
-      parseFloat(data[i][1]);
-
-    if (
-      timestamp instanceof Date &&
-      !isNaN(timestamp.getTime()) &&
-      isFinite(temperature)
-    ) {
-
-      timestamps.push(timestamp);
-
-      temperatures.push(temperature);
-
+    if (!silent) {
+      SpreadsheetApp.getUi().alert(
+        "At least 2 sensor readings are required!"
+      );
     }
 
+    return;
+
   }
 
-  // Check valid data
-  if (temperatures.length === 0) {
+  var data = sensorSheet
+    .getRange(2, 1, lastRow - 1, 2)
+    .getValues();
 
-    SpreadsheetApp.getUi().alert(
-      "No valid temperature data found!"
-    );
+  // Get latest 6 valid readings
+  var validData = data.filter(function(row) {
+
+    return row[0] instanceof Date &&
+      !isNaN(row[0].getTime()) &&
+      typeof row[1] === "number" &&
+      Number.isFinite(row[1]);
+
+  }).slice(-6);
+
+  if (validData.length < 2) {
+
+    if (!silent) {
+      SpreadsheetApp.getUi().alert(
+        "Not enough valid temperature readings!"
+      );
+    }
 
     return;
+
   }
 
-  // Calculate SMA using last 6 readings
-  var forecastValue = calculateSMA(
-    temperatures,
-    6
-  );
+  // Latest sensor timestamp
+  var latestTimestamp =
+    validData[validData.length - 1][0];
 
-  // Get latest timestamp
-  var lastTimestamp =
-    timestamps[timestamps.length - 1];
+  var firstTimestamp =
+    validData[0][0].getTime();
+
+  // Convert timestamp into elapsed hours
+  var x = validData.map(function(row) {
+
+    return (
+      row[0].getTime() - firstTimestamp
+    ) / 3600000;
+
+  });
+
+  // Temperature values
+  var y = validData.map(function(row) {
+
+    return row[1];
+
+  });
+
+  // Linear Regression calculation
+  var regression =
+    calculateLinearRegression(x, y);
+
+  var slope = regression.slope;
+
+  var intercept = regression.intercept;
 
   var forecasts = [];
 
-  // Forecast next 24 hours
+  // Generate 24-hour forecast
   for (var h = 1; h <= 24; h++) {
 
-    // Next timestamp
     var nextTimestamp = new Date(
-      lastTimestamp.getTime() +
+      latestTimestamp.getTime() +
       h * 60 * 60 * 1000
     );
 
-    // Calculate upper and lower bounds
+    var futureX =
+      (nextTimestamp.getTime() - firstTimestamp)
+      / 3600000;
+
+    var forecastValue =
+      intercept + slope * futureX;
+
+    // Upper and Lower Bound
     var upperBound =
-      forecastValue * 1.1;
+      forecastValue * 1.10;
 
     var lowerBound =
-      forecastValue * 0.9;
+      forecastValue * 0.90;
 
-    // Store forecast
     forecasts.push([
       nextTimestamp,
       forecastValue,
@@ -346,76 +363,106 @@ function generateForecasts() {
 
   }
 
-  // Clear previous forecast data
+  // Clear old forecast values
   if (forecastSheet.getLastRow() > 1) {
 
-    forecastSheet
-      .getRange(
-        2,
-        1,
-        forecastSheet.getLastRow() - 1,
-        4
-      )
-      .clearContent();
-
-  }
-
-  // Save new forecasts
-  forecastSheet
-    .getRange(
+    forecastSheet.getRange(
       2,
       1,
-      forecasts.length,
+      forecastSheet.getLastRow() - 1,
       4
-    )
-    .setValues(forecasts);
+    ).clearContent();
+
+  }
+
+  // Add headers
+  forecastSheet.getRange(1, 1, 1, 4)
+    .setValues([[
+      "Timestamp",
+      "Forecasted Value",
+      "Upper Bound",
+      "Lower Bound"
+    ]]);
+
+  // Insert forecast data
+  forecastSheet.getRange(
+    2,
+    1,
+    forecasts.length,
+    4
+  ).setValues(forecasts);
 
   // Format timestamp
-  forecastSheet
-    .getRange(2, 1, 24, 1)
-    .setNumberFormat(
-      "dd/MM/yyyy HH:mm"
-    );
+  forecastSheet.getRange(2, 1, 24, 1)
+    .setNumberFormat("dd/MM/yyyy HH:mm");
 
-  // Format temperature values
-  forecastSheet
-    .getRange(2, 2, 24, 3)
+  // Format temperature
+  forecastSheet.getRange(2, 2, 24, 3)
     .setNumberFormat("0.000");
 
-  SpreadsheetApp.getUi().alert(
-    "24-hour SMA forecast generated successfully!"
-  );
+  SpreadsheetApp.flush();
+
+  if (!silent) {
+
+    SpreadsheetApp.getUi().alert(
+      "24-hour Linear Regression forecast generated successfully!"
+    );
+
+  }
 
 }
 
 
 // ==========================================================
-// PART 5: SIMPLE MOVING AVERAGE (SMA)
+// PART 5: LINEAR REGRESSION ALGORITHM
 // ==========================================================
 
-function calculateSMA(values, windowSize) {
+function calculateLinearRegression(x, y) {
 
-  // Use available data if less than 6 readings
-  if (values.length < windowSize) {
+  var n = x.length;
 
-    windowSize = values.length;
+  if (n < 2 || n !== y.length) {
+    throw new Error("Invalid regression data.");
+  }
+
+  var sumX = 0;
+  var sumY = 0;
+  var sumXY = 0;
+  var sumXX = 0;
+
+  for (var i = 0; i < n; i++) {
+
+    sumX += x[i];
+    sumY += y[i];
+    sumXY += x[i] * y[i];
+    sumXX += x[i] * x[i];
 
   }
 
-  var sum = 0;
+  var denominator =
+    n * sumXX - sumX * sumX;
 
-  // Calculate sum of last 6 readings
-  for (
-    var i = values.length - windowSize;
-    i < values.length;
-    i++
-  ) {
+  if (Math.abs(denominator) < 1e-12) {
 
-    sum += values[i];
+    throw new Error(
+      "Unable to calculate Linear Regression."
+    );
 
   }
 
-  // Return average
-  return sum / windowSize;
+  var slope =
+    (n * sumXY - sumX * sumY) / denominator;
+
+  var intercept =
+    (sumY - slope * sumX) / n;
+
+  return {
+
+    slope: slope,
+
+    intercept: intercept
+
+  };
 
 }
+
